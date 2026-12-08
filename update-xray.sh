@@ -1,12 +1,10 @@
 #!/usr/bin/env bash
 # update-xray.sh — Установка и обновление кастомного ядра Xray для Remnanode (Docker)
-# Использование: update-xray [install|version|check|status|logs|update-script|uninstall]
+# Использование: update-xray [install|version|enable|disable|remove|check|status|logs|update-script|uninstall]
 
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 
-VERSION="1.0.0"
-# Raw-ссылка на этот скрипт для самообновления (пункт меню «Обновить скрипт»).
-# Пример: https://raw.githubusercontent.com/<user>/<repo>/master/update-xray.sh
+VERSION="1.1.0"
 SCRIPT_REPO_URL="https://raw.githubusercontent.com/sooqa1nya/update-xray/master/update-xray.sh"
 
 INSTALL_DIR="/opt/update-xray"
@@ -21,6 +19,7 @@ LOG_CATEGORY="system"
 SCRIPT_RUN_PATH="$(readlink -f "$0")"
 CLI_CMD="${1:-}"
 NO_LOGS=false
+ASSUME_YES=false
 
 # Путь к бинарнику ядра внутри контейнера (куда пробрасывается файл)
 CONTAINER_XRAY_PATH="/usr/local/bin/xray"
@@ -664,7 +663,7 @@ ensure_compose_volume() {
     fi
 
     # Защита от дублирования: проверяем, нет ли уже этой строки в файле
-    if grep -qF -- "$mapping" "$cf"; then
+    if _compose_has_our_volume; then
         print_message "INFO" "Проброс файла xray в volumes уже существует."
         return 0
     fi
@@ -690,6 +689,206 @@ ensure_compose_volume() {
     print_message "SUCCESS" "Раздел volumes успешно добавлен."
 }
 
+# ============== ВКЛЮЧЕНИЕ / ОТКЛЮЧЕНИЕ / УДАЛЕНИЕ ЯДРА ==============
+# Регулярка строки проброса xray в volumes (любой путь на хосте)
+_volume_re() {
+    printf '%s' "^[[:space:]]*-[[:space:]]*[\"']?[^[:space:]\"']+:${CONTAINER_XRAY_PATH}(:[a-z]+)?[\"']?[[:space:]]*\$"
+}
+
+# Есть ли в compose проброс xray на любой путь
+_compose_has_volume() {
+    local cf
+    cf=$(_compose_file) || return 1
+    grep -qE "$(_volume_re)" "$cf"
+}
+
+# Есть ли в compose проброс именно нашего бинарника (${XRAY_DIR}/xray)
+_compose_has_our_volume() {
+    local cf
+    cf=$(_compose_file) || return 1
+    grep -qE "^[[:space:]]*-[[:space:]]*[\"']?${XRAY_DIR}/xray:${CONTAINER_XRAY_PATH}(:[a-z]+)?[\"']?[[:space:]]*\$" "$cf"
+}
+
+# Состояние кастомного ядра:
+#   enabled  — бинарник есть и проброшен в контейнер
+#   disabled — бинарник есть, проброса нет (контейнер использует штатное ядро)
+#   foreign  — проброс xray ведёт на другой путь
+#   broken   — проброс есть, а файла ядра нет
+#   absent   — ядро не установлено
+core_state() {
+    local has_bin=false
+    [[ -f "${XRAY_DIR}/xray" ]] && has_bin=true
+    if _compose_has_our_volume; then
+        [[ "$has_bin" == true ]] && echo enabled || echo broken
+    elif _compose_has_volume; then
+        echo foreign
+    else
+        [[ "$has_bin" == true ]] && echo disabled || echo absent
+    fi
+}
+
+# Убирает проброс xray из docker-compose (пустую секцию volumes, оставшуюся после этого, тоже)
+remove_compose_volume() {
+    local cf tmp
+    if ! cf=$(_compose_file); then
+        print_message "WARN" "Файл docker-compose не найден по пути ${DOCKER_DIR}."
+        return 1
+    fi
+    if ! _compose_has_volume; then
+        print_message "INFO" "Проброс xray в ${cf} отсутствует."
+        return 0
+    fi
+
+    print_message "INFO" "Обновление файла ${cf}..."
+    cp -f "$cf" "${cf}.bak"
+    tmp=$(mktemp)
+    awk -v re="$(_volume_re)" '
+        BEGIN { hold = ""; removed = 0 }
+        {
+            line = $0
+            if (hold != "") {
+                if (line ~ re) { removed = 1; next }
+                if (removed && line !~ /^[[:space:]]*-/) { hold = ""; removed = 0 }
+                else { print hold; hold = ""; removed = 0 }
+            }
+            if (line ~ /^[[:space:]]*volumes:[[:space:]]*$/) { hold = line; next }
+            if (line ~ re) next
+            print line
+        }
+        END { if (hold != "" && !removed) print hold }
+    ' "$cf" > "$tmp" && cat "$tmp" > "$cf"
+    rm -f "$tmp"
+
+    if _compose_has_volume; then
+        print_message "ERROR" "Не удалось убрать проброс xray из ${cf}. Резервная копия: ${cf}.bak"
+        return 1
+    fi
+    print_message "SUCCESS" "Проброс xray убран из volumes."
+}
+
+# Остановка контейнера и запуск по новой с выводом логов
+restart_with_logs() {
+    echo "========================================"
+    stop_stack
+    start_stack || return 1
+    if [[ "$NO_LOGS" != true ]] && _ui_interactive; then
+        follow_logs
+    fi
+    return 0
+}
+
+disable_core() {
+    LOG_CATEGORY="update"
+    if [[ "$EUID" -ne 0 ]]; then
+        print_message "ERROR" "Для этой операции требуются права root."
+        return 1
+    fi
+    if ! _compose_file > /dev/null; then
+        print_message "ERROR" "Файл docker-compose не найден в ${DOCKER_DIR}."
+        return 1
+    fi
+    if ! _compose_has_volume; then
+        print_message "INFO" "Кастомное ядро уже отключено."
+        return 0
+    fi
+    remove_compose_volume || return 1
+    print_message "SUCCESS" "Кастомное ядро отключено. Файл ${XRAY_DIR}/xray сохранён."
+    restart_with_logs
+}
+
+enable_core() {
+    LOG_CATEGORY="update"
+    if [[ "$EUID" -ne 0 ]]; then
+        print_message "ERROR" "Для этой операции требуются права root."
+        return 1
+    fi
+    if [[ ! -f "${XRAY_DIR}/xray" ]]; then
+        print_message "ERROR" "Ядро не найдено в ${XRAY_DIR}. Сначала установите его (install)."
+        return 1
+    fi
+    if ! _compose_file > /dev/null; then
+        print_message "ERROR" "Файл docker-compose не найден в ${DOCKER_DIR}."
+        return 1
+    fi
+    if _compose_has_our_volume; then
+        print_message "INFO" "Кастомное ядро уже включено."
+        return 0
+    fi
+    ensure_compose_volume
+    _compose_has_our_volume || { print_message "ERROR" "Не удалось добавить проброс xray в docker-compose."; return 1; }
+    print_message "SUCCESS" "Кастомное ядро включено."
+    restart_with_logs
+}
+
+# Включено/проброс есть -> отключить; иначе -> включить
+toggle_core() {
+    case "$(core_state)" in
+        enabled|foreign|broken) disable_core ;;
+        *) enable_core ;;
+    esac
+}
+
+# Защита от удаления системных путей, docker-compose и самого скрипта
+_safe_remove_dir() {
+    local d="${XRAY_DIR%/}"
+    _valid_path "$d" || return 1
+    (( $(tr -cd '/' <<< "$d" | wc -c) >= 2 )) || return 1
+    case "$d" in
+        /usr/local|/usr/bin|/usr/sbin|/usr/lib|/usr/share|/var/lib|/var/log|/var/tmp|/var/www) return 1 ;;
+    esac
+    [[ "${DOCKER_DIR%/}/" == "${d}/"* ]] && return 1
+    [[ "${INSTALL_DIR%/}/" == "${d}/"* ]] && return 1
+    return 0
+}
+
+remove_core() {
+    LOG_CATEGORY="update"
+    local ans extra
+    if [[ "$EUID" -ne 0 ]]; then
+        print_message "ERROR" "Для этой операции требуются права root."
+        return 1
+    fi
+    if ! _safe_remove_dir; then
+        print_message "ERROR" "Удаление ${XRAY_DIR} запрещено: путь системный либо содержит docker-compose или папку скрипта."
+        return 1
+    fi
+    if [[ ! -e "$XRAY_DIR" ]] && ! _compose_has_volume; then
+        print_message "INFO" "Кастомное ядро не установлено — удалять нечего."
+        return 0
+    fi
+
+    print_message "WARN" "Будет убран проброс xray из docker-compose, удалена папка ${BOLD}${XRAY_DIR}${RESET} и перезапущен контейнер."
+    print_message "INFO" "Сам скрипт и его настройки не затрагиваются."
+    if [[ -d "$XRAY_DIR" ]]; then
+        extra=$(find "$XRAY_DIR" -mindepth 1 -not -name xray 2>/dev/null | wc -l)
+        (( extra > 0 )) && print_message "WARN" "В папке есть другие файлы (${extra} шт.) — они тоже будут удалены."
+    fi
+    if [[ "$ASSUME_YES" != true ]]; then
+        ui_confirm ans "Удалить кастомное ядро полностью?"
+        if [[ "$ans" != "y" ]]; then
+            print_message "INFO" "Удаление отменено."
+            return 0
+        fi
+    fi
+
+    # Сначала убираем проброс, иначе docker создаст на месте файла пустую директорию
+    if _compose_file > /dev/null; then
+        remove_compose_volume || return 1
+    else
+        print_message "WARN" "Файл docker-compose не найден в ${DOCKER_DIR} — пропуск правки."
+    fi
+
+    if [[ -e "$XRAY_DIR" ]]; then
+        if ! rm -rf "$XRAY_DIR"; then
+            print_message "ERROR" "Не удалось удалить ${XRAY_DIR}."
+            return 1
+        fi
+    fi
+    rm -f "$INSTALLED_FILE"
+    print_message "SUCCESS" "Кастомное ядро полностью удалено."
+    restart_with_logs
+}
+
 # ============== УСТАНОВКА / ОБНОВЛЕНИЕ ЯДРА ==============
 _installed_field() {
     local f1="" f2="" f3=""
@@ -709,7 +908,8 @@ _binary_version_short() {
 
 install_core() {
     LOG_CATEGORY="update"
-    local target="${XRAY_DIR}/xray" is_new=false tmp ver_line rc
+    local target="${XRAY_DIR}/xray" is_new=false tmp ver_line rc pre_state
+    pre_state=$(core_state)
 
     if [[ "$EUID" -ne 0 ]]; then
         print_message "ERROR" "Для установки требуются права root."
@@ -773,8 +973,12 @@ install_core() {
     chmod 755 "$target"
     echo "${RELEASE_TAG}|$(date '+%Y-%m-%d %H:%M')|${XRAY_REPO}" > "$INSTALLED_FILE"
 
-    # Добавляем/проверяем volumes в docker-compose
-    ensure_compose_volume
+    # Добавляем/проверяем volumes в docker-compose (отключённое ядро молча не включаем)
+    if [[ "$pre_state" == "disabled" ]]; then
+        print_message "INFO" "Кастомное ядро отключено — проброс в docker-compose не добавляется (включить: update-xray enable)."
+    else
+        ensure_compose_volume
+    fi
 
     print_message "SUCCESS" "Установка ядра завершена!"
     print_message "INFO" "Установленная версия: ${BOLD}${ver_line}${RESET}"
@@ -928,7 +1132,7 @@ update_script() {
 # ============== КАРТОЧКА СТАТУСА ==============
 show_status_card() {
     local title="${GREEN}${BOLD}Xray Updater${RESET}  ${LIGHT_GRAY}v${VERSION}${RESET}"
-    local repo_val ver_val inst_val dir_val docker_val asset_val
+    local repo_val ver_val inst_val dir_val docker_val asset_val state_val
     local bin_ver inst_tag inst_date cf
 
     repo_val="${BOLD}${XRAY_REPO}${RESET}"
@@ -953,6 +1157,14 @@ show_status_card() {
         inst_val="${RED}Не установлено${RESET}"
     fi
 
+    case "$(core_state)" in
+        enabled)  state_val="${GREEN}Включено${RESET}" ;;
+        disabled) state_val="${YELLOW}Отключено${RESET} ${LIGHT_GRAY}(штатное ядро контейнера)${RESET}" ;;
+        foreign)  state_val="${YELLOW}⚠ Проброс ведёт на другой путь${RESET}" ;;
+        broken)   state_val="${RED}✗ Проброс есть, файла ядра нет${RESET}" ;;
+        *)        state_val="${LIGHT_GRAY}Не установлено${RESET}" ;;
+    esac
+
     dir_val="${BOLD}${XRAY_DIR}${RESET}"
 
     if cf=$(_compose_file); then
@@ -966,6 +1178,7 @@ show_status_card() {
         "Файл релиза" "$asset_val" \
         "Версия"      "$ver_val" \
         "Установлено" "$inst_val" \
+        "Состояние"   "$state_val" \
         "Ядро в"      "$dir_val" \
         "Docker"      "$docker_val"
 }
@@ -1275,27 +1488,35 @@ main_menu() {
         ui_menu_reset
         ui_menu_add 1 "Установить / обновить ядро" primary
         ui_menu_add 2 "Версия ядра (latest / выбор версии)" primary
+        case "$(core_state)" in
+            enabled|foreign|broken) ui_menu_add 3 "Отключить кастомное ядро" warn ;;
+            *)                      ui_menu_add 3 "Включить кастомное ядро" primary ;;
+        esac
         ui_menu_gap
-        ui_menu_add 3 "Репозиторий с ядром"
-        ui_menu_add 4 "Директории (ядро / docker-compose)"
-        ui_menu_add 5 "Логи"
+        ui_menu_add 4 "Репозиторий с ядром"
+        ui_menu_add 5 "Директории (ядро / docker-compose)"
+        ui_menu_add 6 "Логи"
         ui_menu_gap
-        ui_menu_add 6 "Обновить скрипт" warn
-        ui_menu_add 7 "Удалить скрипт" danger
+        ui_menu_add 7 "Удалить кастомное ядро (volume + папка)" danger
+        ui_menu_gap
+        ui_menu_add 8 "Обновить скрипт" warn
+        ui_menu_add 9 "Удалить сам скрипт" danger
         ui_menu_gap
         ui_menu_add 0 "Выход"
-        ui_menu_footer "Команды: update-xray [install [тег]|version [тег]|check|status|logs|update-script|uninstall]"
+        ui_menu_footer "Команды: update-xray [install [тег]|version [тег]|enable|disable|remove|check|status|logs|update-script|uninstall]"
         ui_menu_choose choice "$choice"
         echo ""
 
         case "$choice" in
             1) install_core; echo ""; read -rp "Нажмите Enter..." ;;
             2) menu_version ;;
-            3) menu_repo ;;
-            4) menu_paths ;;
-            5) menu_logs ;;
-            6) update_script; echo ""; read -rp "Нажмите Enter..." ;;
-            7) uninstall_all ;;
+            3) toggle_core; echo ""; read -rp "Нажмите Enter..." ;;
+            4) menu_repo ;;
+            5) menu_paths ;;
+            6) menu_logs ;;
+            7) remove_core; echo ""; read -rp "Нажмите Enter..." ;;
+            8) update_script; echo ""; read -rp "Нажмите Enter..." ;;
+            9) uninstall_all ;;
             0) exit 0 ;;
         esac
     done
@@ -1319,7 +1540,11 @@ load_or_init "$@"
 
 ARGS=()
 for a in "$@"; do
-    if [[ "$a" == "--no-logs" ]]; then NO_LOGS=true; else ARGS+=("$a"); fi
+    case "$a" in
+        --no-logs) NO_LOGS=true ;;
+        -y|--yes)  ASSUME_YES=true ;;
+        *)         ARGS+=("$a") ;;
+    esac
 done
 set -- "${ARGS[@]}"
 
@@ -1339,6 +1564,15 @@ case "${1:-}" in
             echo "${XRAY_VERSION}"
         fi
         ;;
+    enable)
+        enable_core
+        ;;
+    disable)
+        disable_core
+        ;;
+    remove)
+        remove_core
+        ;;
     check)
         check_updates
         ;;
@@ -1355,7 +1589,7 @@ case "${1:-}" in
         uninstall_all
         ;;
     *)
-        echo "Использование: update-xray [install [тег|latest]|version [тег|latest]|check|status|logs|update-script|uninstall] [--no-logs]"
+        echo "Использование: update-xray [install [тег|latest]|version [тег|latest]|enable|disable|remove|check|status|logs|update-script|uninstall] [--no-logs] [--yes]"
         exit 1
         ;;
 esac
