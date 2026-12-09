@@ -4,7 +4,7 @@
 
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 
-VERSION="1.1.0"
+VERSION="1.1.1"
 SCRIPT_REPO_URL="https://raw.githubusercontent.com/sooqa1nya/update-xray/master/update-xray.sh"
 
 INSTALL_DIR="/opt/update-xray"
@@ -379,19 +379,20 @@ ui_input() {
 }
 
 ui_confirm() {
-    local __var="$1" q="${2:-}" ans
+    # Локальные переменные с префиксом __, чтобы не затенять имя переменной вызывающего кода
+    local __var="$1" __q="${2:-}" __ans
     ui_spin_stop
     while true; do
-        if ! read -rp "$(echo -e "${GREEN}[?]${RESET} ${q:+$q }(${GREEN}${BOLD}Y${RESET}/${RED}${BOLD}N${RESET}): ")" ans; then
+        if ! read -rp "$(echo -e "${GREEN}[?]${RESET} ${__q:+$__q }(${GREEN}${BOLD}Y${RESET}/${RED}${BOLD}N${RESET}): ")" __ans; then
             echo ""
             printf -v "$__var" '%s' "n"
             return 0
         fi
-        case "${ans,,}" in
+        case "${__ans,,}" in
             y) printf -v "$__var" '%s' "y"; return 0 ;;
             n) printf -v "$__var" '%s' "n"; return 0 ;;
         esac
-        if [[ -n "$(LC_ALL=C tr -d '\000-\177' <<< "$ans")" ]]; then
+        if [[ -n "$(LC_ALL=C tr -d '\000-\177' <<< "$__ans")" ]]; then
             echo -e "    ${YELLOW}Переключите раскладку на английскую (Y/N)${RESET}"
         else
             echo -e "    ${YELLOW}Введите Y или N${RESET}"
